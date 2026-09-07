@@ -105,20 +105,14 @@ struct AntiClassDump {
       errs() << "No ObjC Class Found in :" << M.getSourceFileName() << "\n";
       return false;
     }
+    SmallVector<GlobalVariable *, 32> Pending;
+    SmallPtrSet<GlobalVariable *, 32> Seen;
     for (GlobalVariable *OLCGV : OLCGVs) {
       ConstantArray *OBJC_LABEL_CLASS_CDS =
           dyn_cast<ConstantArray>(OLCGV->getInitializer());
       assert(OBJC_LABEL_CLASS_CDS &&
              "OBJC_LABEL_CLASS_$ Not ConstantArray.Is the target using "
              "unsupported legacy runtime?");
-      SmallVector<std::string, 4>
-          readyclses;                   // This is for storing classes that
-                                        // can be used in handleClass()
-      std::deque<std::string> tmpclses; // This is temporary storage for classes
-      std::unordered_map<std::string /*class*/, std::string /*super class*/>
-          dependency;
-      std::unordered_map<std::string /*Class*/, GlobalVariable *>
-          GVMapping; // Map ClassName to corresponding GV
       for (unsigned int i = 0; i < OBJC_LABEL_CLASS_CDS->getNumOperands();
            i++) {
         ConstantExpr *clsEXPR =
@@ -128,58 +122,41 @@ struct AntiClassDump {
         GlobalVariable *CEGV = dyn_cast<GlobalVariable>(
             opaquepointers ? OBJC_LABEL_CLASS_CDS->getOperand(i)
                            : clsEXPR->getOperand(0));
-        ConstantStruct *clsCS =
-            dyn_cast<ConstantStruct>(CEGV->getInitializer());
-        /*
-          First Operand MetaClass.
-          Second Operand SuperClass
-          Fifth Operand ClassRO
-        */
-        GlobalVariable *SuperClassGV =
-            dyn_cast_or_null<GlobalVariable>(clsCS->getOperand(1));
-        SuperClassGV = readPtrauth(SuperClassGV);
-        std::string supclsName = "";
-        std::string clsName = CEGV->getName().str();
-        clsName.replace(clsName.find("OBJC_CLASS_$_"), strlen("OBJC_CLASS_$_"),
-                        "");
-
-        if (SuperClassGV) { // We need to handle Classed that doesn't have a
-                            // base
-          supclsName = SuperClassGV->getName().str();
-          supclsName.replace(supclsName.find("OBJC_CLASS_$_"),
-                             strlen("OBJC_CLASS_$_"), "");
-        }
-        dependency[clsName] = supclsName;
-        GVMapping[clsName] = CEGV;
-        if (supclsName == "" /*NULL Super Class*/ ||
-            (SuperClassGV &&
-             !SuperClassGV->hasInitializer() /*External Super Class*/)) {
-          readyclses.emplace_back(clsName);
-        } else {
-          tmpclses.emplace_back(clsName);
-        }
-        // Sort Initialize Sequence Based On Dependency
-        while (tmpclses.size()) {
-          std::string clstmp = tmpclses.front();
-          tmpclses.pop_front();
-          std::string SuperClassName = dependency[clstmp];
-          if (SuperClassName != "" &&
-              std::find(readyclses.begin(), readyclses.end(), SuperClassName) ==
-                  readyclses.end()) {
-            // SuperClass is unintialized non-null class.Push back and waiting
-            // until baseclass is allocated
-            tmpclses.emplace_back(clstmp);
-          } else {
-            // BaseClass Ready. Push into ReadyClasses
-            readyclses.emplace_back(clstmp);
-          }
-        }
-
-        // Now run handleClass for each class
-        for (std::string className : readyclses) {
-          handleClass(GVMapping[className], &M);
-        }
+        if (CEGV && Seen.insert(CEGV).second)
+          Pending.push_back(CEGV);
       }
+    }
+    // Collect the complete dependency set before scheduling. Reprocessing the
+    // ready prefix for every class creates N*(N+1)/2 initializers.
+    SmallPtrSet<GlobalVariable *, 32> Remaining(Seen.begin(), Seen.end());
+    while (!Pending.empty()) {
+      SmallVector<GlobalVariable *, 32> Deferred;
+      bool Progress = false;
+      for (GlobalVariable *Class : Pending) {
+        auto *CS = Class->hasInitializer()
+                       ? dyn_cast<ConstantStruct>(Class->getInitializer())
+                       : nullptr;
+        if (!CS || CS->getNumOperands() < 5) {
+          Remaining.erase(Class);
+          Progress = true;
+          continue;
+        }
+        auto *Super = readPtrauth(dyn_cast<GlobalVariable>(
+            CS->getOperand(1)->stripPointerCasts()));
+        if (Super && Remaining.count(Super)) {
+          Deferred.push_back(Class);
+          continue;
+        }
+        handleClass(Class, &M);
+        Remaining.erase(Class);
+        Progress = true;
+      }
+      if (!Progress && !Deferred.empty()) {
+        errs() << "[AntiClassDump] Unresolved class dependency cycle; "
+                  "retaining remaining classes\n";
+        break;
+      }
+      Pending = std::move(Deferred);
     }
     return true;
   } // transformModule

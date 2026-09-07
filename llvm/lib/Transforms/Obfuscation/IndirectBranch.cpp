@@ -38,6 +38,7 @@ struct IndirectBranch {
   std::unordered_map<BasicBlock *, unsigned long long> indexmap;
   std::unordered_map<Function *, ConstantInt *> encmap;
   std::unordered_set<Function *> to_obf_funcs;
+  SmallVector<GlobalValue *, 32> UsedGlobals;
   explicit IndirectBranch(bool flag) {
     this->flag = flag;
     this->initialized = false;
@@ -103,7 +104,7 @@ struct IndirectBranch {
       GlobalVariable *Table = new GlobalVariable(
           M, AT, false, GlobalValue::LinkageTypes::PrivateLinkage,
           BlockAddressArray, "IndirectBranchingGlobalTable");
-      appendToCompilerUsed(M, {Table});
+      UsedGlobals.push_back(Table);
     }
     this->initialized = true;
     return true;
@@ -130,14 +131,14 @@ struct IndirectBranch {
 
     Value *zero = ConstantInt::get(Int32Ty, 0);
 
-    IRBuilder<NoFolder> *IRBEntry =
-        new IRBuilder<NoFolder>(&Func.getEntryBlock().front());
+    IRBuilder<NoFolder> EntryBuilder(&Func.getEntryBlock().front());
+    IRBuilder<NoFolder> *IRBEntry = &EntryBuilder;
     for (BranchInst *BI : BIs) {
-      if (UseStackTemp &&
-          IRBEntry->GetInsertPoint() !=
-              (BasicBlock::iterator)Func.getEntryBlock().front())
-        IRBEntry->SetInsertPoint(Func.getEntryBlock().getTerminator());
-      IRBuilder<NoFolder> *IRBBI = new IRBuilder<NoFolder>(BI);
+      // Refresh the insertion point: replacing entry's original branch may
+      // have invalidated the previous builder position.
+      IRBEntry->SetInsertPoint(&Func.getEntryBlock().front());
+      IRBuilder<NoFolder> BranchBuilder(BI);
+      IRBuilder<NoFolder> *IRBBI = &BranchBuilder;
       SmallVector<BasicBlock *, 2> BBs;
       // We use the condition's evaluation result to generate the GEP
       // instruction  False evaluates to 0 while true evaluates to 1.  So here
@@ -166,7 +167,7 @@ struct IndirectBranch {
         LoadFrom = new GlobalVariable(
             *M, AT, false, GlobalValue::LinkageTypes::PrivateLinkage,
             BlockAddressArray, "HikariConditionalLocalIndirectBranchingTable");
-        appendToCompilerUsed(*Func.getParent(), {LoadFrom});
+        UsedGlobals.push_back(LoadFrom);
       } else {
         LoadFrom = M->getGlobalVariable("IndirectBranchingGlobalTable", true);
       }
@@ -200,7 +201,7 @@ struct IndirectBranch {
                                IndexEncKey->getValue() ^
                                    indexmap[BI->getSuccessor(0)]),
               "IndirectBranchingIndex");
-          appendToCompilerUsed(*M, {indexgv});
+          UsedGlobals.push_back(indexgv);
           indexval = (UseStackTemp ? IRBEntry : IRBBI)
                          ->CreateLoad(indexgv->getValueType(), indexgv);
         } else {
@@ -245,7 +246,7 @@ struct IndirectBranch {
             ConstantInt::get(Int32Ty,
                              encenckey->getValue() ^ encmap[&Func]->getValue()),
             "IndirectBranchingAddressEncryptKey");
-        appendToCompilerUsed(*M, enckeyGV);
+        UsedGlobals.push_back(enckeyGV);
         enckeyLoad = IRBBI->CreateXor(
             IRBBI->CreateLoad(enckeyGV->getValueType(), enckeyGV), encenckey);
         LI =
@@ -288,6 +289,10 @@ llvm::IndirectBranchPass::run(Module &M, ModuleAnalysisManager &) {
   for (Function &F : M)
     if (Transform.to_obf_funcs.count(&F))
       Transform.transformFunction(F);
+  // Rebuilding an ever-growing retention array per branch retains quadratic
+  // amounts of uniqued constant data in the LLVM context.
+  if (!Transform.UsedGlobals.empty())
+    appendToCompilerUsed(M, Transform.UsedGlobals);
   return Transform.to_obf_funcs.empty() ? PreservedAnalyses::all()
                                        : PreservedAnalyses::none();
 }

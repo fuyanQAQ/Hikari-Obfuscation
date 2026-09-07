@@ -33,6 +33,7 @@ struct StringEncryption {
       encstatus;
   std::unordered_map<GlobalVariable *, std::pair<Constant *, GlobalVariable *>>
       mgv2keys;
+  std::unordered_map<GlobalVariable *, GlobalVariable *> bufferStatus;
   std::unordered_map<Constant *, SmallVector<unsigned int, 16>>
       unencryptedindex;
   SmallVector<GlobalVariable *, 32> genedgv;
@@ -484,7 +485,7 @@ struct StringEncryption {
     // Insert DecryptionCode
     HandleDecryptionBlock(B, C, GV2Keys);
     IRBuilder<> IRB(A, A->getFirstNonPHIOrDbgOrLifetime());
-    // Add atomic load checking status in A
+    // Fast path for a function whose buffers have all been published.
     LoadInst *LI = IRB.CreateLoad(StatusGV->getValueType(), StatusGV,
                                   "LoadEncryptionStatus");
     LI->setAtomic(
@@ -495,12 +496,12 @@ struct StringEncryption {
     A->getTerminator()->eraseFromParent();
     BranchInst::Create(B, C, condition, A);
     // Add StoreInst atomically in C start
-    // No matter control flow is coming from A or B, the GVs must be decrypted
+    // The per-buffer guards below publish all writes before this fast path.
     StoreInst *SI =
         new StoreInst(ConstantInt::get(Type::getInt32Ty(Func->getContext()), 1),
                       StatusGV, C->getFirstNonPHIOrDbgOrLifetime());
     SI->setAlignment(Align(4));
-    SI->setAtomic(AtomicOrdering::Release); // Release the lock acquired in LI
+    SI->setAtomic(AtomicOrdering::Release);
   } // End of HandleFunction
 
   GlobalVariable *ObjectiveCString(GlobalVariable *GV, std::string name,
@@ -565,6 +566,36 @@ struct StringEncryption {
                             std::pair<Constant *, GlobalVariable *>>::iterator
              iter = GV2Keys.begin();
          iter != GV2Keys.end(); ++iter) {
+      // One guard per shared destination, not per caller. A winner performs
+      // only loads/XORs/stores; waiters acquire its completed publication.
+      Module &M = *B->getModule();
+      GlobalVariable *&Status = bufferStatus[iter->first];
+      if (!Status) {
+        Status = new GlobalVariable(
+            M, IRB.getInt32Ty(), false, GlobalValue::PrivateLinkage,
+            IRB.getInt32(0), "StringEncryptionBufferStatus");
+        Status->setAlignment(Align(4));
+      }
+      Function *F = B->getParent();
+      BasicBlock *Claim = BasicBlock::Create(M.getContext(), "str.claim", F, C);
+      BasicBlock *Decrypt = BasicBlock::Create(M.getContext(), "str.decrypt", F, C);
+      BasicBlock *Wait = BasicBlock::Create(M.getContext(), "str.wait", F, C);
+      BasicBlock *Next = BasicBlock::Create(M.getContext(), "str.ready", F, C);
+      auto *Ready = IRB.CreateLoad(IRB.getInt32Ty(), Status);
+      Ready->setAtomic(AtomicOrdering::Acquire);
+      Ready->setAlignment(Align(4));
+      IRB.CreateCondBr(IRB.CreateICmpEQ(Ready, IRB.getInt32(2)), Next, Claim);
+      IRB.SetInsertPoint(Claim);
+      auto *ClaimResult = IRB.CreateAtomicCmpXchg(
+          Status, IRB.getInt32(0), IRB.getInt32(1), MaybeAlign(4),
+          AtomicOrdering::AcquireRelease, AtomicOrdering::Acquire);
+      IRB.CreateCondBr(IRB.CreateExtractValue(ClaimResult, 1), Decrypt, Wait);
+      IRB.SetInsertPoint(Wait);
+      auto *Published = IRB.CreateLoad(IRB.getInt32Ty(), Status);
+      Published->setAtomic(AtomicOrdering::Acquire);
+      Published->setAlignment(Align(4));
+      IRB.CreateCondBr(IRB.CreateICmpEQ(Published, IRB.getInt32(2)), Next, Wait);
+      IRB.SetInsertPoint(Decrypt);
       bool rust_string =
           !isa<ConstantDataSequential>(iter->first->getInitializer());
       ConstantAggregate *CA =
@@ -607,6 +638,11 @@ struct StringEncryption {
         IRB.CreateStore(XORed, DecryptedGEP);
         realkeyoff++;
       }
+      auto *Publish = IRB.CreateStore(IRB.getInt32(2), Status);
+      Publish->setAtomic(AtomicOrdering::Release);
+      Publish->setAlignment(Align(4));
+      IRB.CreateBr(Next);
+      IRB.SetInsertPoint(Next);
     }
     IRB.CreateBr(C);
   } // End of HandleDecryptionBlock

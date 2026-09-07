@@ -1,7 +1,8 @@
 """Compile each option with a fresh loader, then compare safe runtime cases.
 
-Usage: python3 run-npm-smoke.py BUILD_LIB_DIR XCODE_TOOLCHAIN_DIR
-Uses the unmodified Xcode toolchain, never the already injected Hanabi copy.
+Usage: python3 run-npm-smoke.py BUILD_LIB_DIR XCODE_TOOLCHAIN_DIR [--installed]
+Default: inject into the unmodified Xcode toolchain.
+--installed: run the already patched toolchain without environment injection.
 """
 import os
 from pathlib import Path
@@ -11,12 +12,15 @@ import tempfile
 
 sources = Path(__file__).resolve().parent
 libs, toolchain = map(Path, sys.argv[1:3])
+assert sys.argv[3:] in ([], ["--installed"]), "unknown arguments"
+installed = sys.argv[3:] == ["--installed"]
 out = Path(tempfile.mkdtemp(prefix="hanabi-npm-smoke-"))
 sdk = subprocess.check_output(
     ["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
 env = dict(os.environ)
 env.pop("DYLD_INSERT_LIBRARIES", None)
-injected = dict(env, DYLD_INSERT_LIBRARIES=str(libs / "libLLVMHanabi.dylib"))
+injected = (env if installed else
+            dict(env, DYLD_INSERT_LIBRARIES=str(libs / "libLLVMHanabi.dylib")))
 options = [
     "enable-acdobf", "enable-adb", "enable-antihook", "enable-bcfobf",
     "enable-constenc", "enable-cffobf", "enable-fco", "enable-funcwra",
