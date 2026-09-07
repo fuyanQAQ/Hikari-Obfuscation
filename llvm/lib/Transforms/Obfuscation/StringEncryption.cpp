@@ -20,11 +20,11 @@ static cl::opt<uint32_t>
                        cl::desc("Choose the probability [%] each element of "
                                 "ConstantDataSequential will be "
                                 "obfuscated by the -strcry pass"));
-static uint32_t ElementEncryptProbTemp = 100;
 
 namespace llvm {
-struct StringEncryption : public ModulePass {
-  static char ID;
+struct StringEncryption {
+  uint32_t ElementEncryptProbTemp = 100;
+
   bool flag;
   bool appleptrauth;
   bool opaquepointers;
@@ -36,11 +36,11 @@ struct StringEncryption : public ModulePass {
   std::unordered_map<Constant *, SmallVector<unsigned int, 16>>
       unencryptedindex;
   SmallVector<GlobalVariable *, 32> genedgv;
-  StringEncryption() : ModulePass(ID) { this->flag = true; }
+  StringEncryption() { this->flag = true; }
 
-  StringEncryption(bool flag) : ModulePass(ID) { this->flag = flag; }
+  StringEncryption(bool flag) { this->flag = flag; }
 
-  StringRef getPassName() const override { return "StringEncryption"; }
+  StringRef getPassName() const { return "StringEncryption"; }
 
   bool handleableGV(GlobalVariable *GV) {
 #if LLVM_VERSION_MAJOR >= 18
@@ -59,8 +59,8 @@ struct StringEncryption : public ModulePass {
     return false;
   }
 
-  bool runOnModule(Module &M) override {
-    // in runOnModule. We simple iterate function list and dispatch functions
+  bool transformModule(Module &M) {
+    // in transformModule. We simple iterate function list and dispatch functions
     // to handlers
     this->appleptrauth = hasApplePtrauth(&M);
 #if LLVM_VERSION_MAJOR >= 17
@@ -612,11 +612,17 @@ struct StringEncryption : public ModulePass {
   } // End of HandleDecryptionBlock
 };
 
-ModulePass *createStringEncryptionPass(bool flag) {
-  return new StringEncryption(flag);
-}
+
 } // namespace llvm
 
-char StringEncryption::ID = 0;
-INITIALIZE_PASS(StringEncryption, "strcry", "Enable String Encryption", false,
-                false)
+
+
+PreservedAnalyses llvm::StringEncryptionPass::run(Module &M, ModuleAnalysisManager &) {
+
+  StringEncryption Transform(Enabled);
+  Transform.transformModule(M);
+
+  // These transforms may edit globals as well as instructions. Do not retain
+  // cached module or function analyses across the transformation.
+  return PreservedAnalyses::none();
+}

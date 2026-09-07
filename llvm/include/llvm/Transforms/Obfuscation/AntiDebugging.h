@@ -2,12 +2,16 @@
 #define _ANTI_DEBUGGING_H_
 
 #include "llvm/IR/PassManager.h"
-#include "llvm/Pass.h"
 
 namespace llvm {
 
-ModulePass *createAntiDebuggingPass(bool flag);
-void initializeAntiDebuggingPass(PassRegistry &Registry);
+class AntiDebuggingPass : public PassInfoMixin<AntiDebuggingPass> {
+  bool Enabled;
+public:
+  explicit AntiDebuggingPass(bool Enabled = true) : Enabled(Enabled) {}
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
+  static bool isRequired() { return true; }
+};
 
 } // namespace llvm
 

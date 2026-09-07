@@ -2,12 +2,16 @@
 #define _ANTI_HOOK_H_
 
 #include "llvm/IR/PassManager.h"
-#include "llvm/Pass.h"
 
 namespace llvm {
 
-ModulePass *createAntiHookPass(bool flag);
-void initializeAntiHookPass(PassRegistry &Registry);
+class AntiHookPass : public PassInfoMixin<AntiHookPass> {
+  bool Enabled;
+public:
+  explicit AntiHookPass(bool Enabled = true) : Enabled(Enabled) {}
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
+  static bool isRequired() { return true; }
+};
 
 } // namespace llvm
 

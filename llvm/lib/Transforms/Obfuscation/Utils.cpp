@@ -15,6 +15,18 @@
 
 using namespace llvm;
 
+bool llvm::hasObfuscationSwiftError(const Function &F) {
+  for (const Argument &Arg : F.args())
+    if (Arg.hasSwiftErrorAttr())
+      return true;
+  for (const BasicBlock &BB : F)
+    for (const Instruction &I : BB)
+      if (const auto *AI = dyn_cast<AllocaInst>(&I))
+        if (AI->isSwiftError())
+          return true;
+  return false;
+}
+
 namespace llvm {
 
 // Shamefully borrowed from ../Scalar/RegToMem.cpp :(
@@ -126,6 +138,14 @@ bool toObfuscate(bool flag, Function *f, std::string attribute) {
   if (f->isDeclaration() || f->hasAvailableExternallyLinkage()) {
     return false;
   }
+  // The existing transforms do not preserve coroutine tail-call adjacency or
+  // the restricted uses of swifterror storage. Gate by IR, not symbol spelling.
+  if (f->isPresplitCoroutine() || hasObfuscationSwiftError(*f))
+    return false;
+  for (Instruction &I : instructions(f))
+    if (const auto *Call = dyn_cast<CallInst>(&I))
+      if (Call->isMustTailCall())
+        return false;
   std::string attr = attribute;
   std::string attrNo = "no" + attr;
   if (readAnnotationMetadata(f, attrNo) || readFlag(f, attrNo)) {

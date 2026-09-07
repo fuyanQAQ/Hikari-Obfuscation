@@ -22,7 +22,6 @@ static cl::opt<uint32_t>
              cl::desc("Choose the probability [%] For Each CallSite To Be "
                       "Obfuscated By FunctionWrapper"),
              cl::value_desc("Probability Rate"), cl::init(30), cl::Optional);
-static uint32_t ProbRateTemp = 30;
 
 static cl::opt<uint32_t> ObfTimes(
     "fw_times",
@@ -31,13 +30,14 @@ static cl::opt<uint32_t> ObfTimes(
     cl::value_desc("Number of Times"), cl::init(2), cl::Optional);
 
 namespace llvm {
-struct FunctionWrapper : public ModulePass {
-  static char ID;
+struct FunctionWrapper {
+  uint32_t ProbRateTemp = 30;
+
   bool flag;
-  FunctionWrapper() : ModulePass(ID) { this->flag = true; }
-  FunctionWrapper(bool flag) : ModulePass(ID) { this->flag = flag; }
-  StringRef getPassName() const override { return "FunctionWrapper"; }
-  bool runOnModule(Module &M) override {
+  FunctionWrapper() { this->flag = true; }
+  FunctionWrapper(bool flag) { this->flag = flag; }
+  StringRef getPassName() const { return "FunctionWrapper"; }
+  bool transformModule(Module &M) {
     SmallVector<CallSite *, 16> callsites;
     for (Function &F : M) {
       if (toObfuscate(flag, &F, "fw")) {
@@ -59,7 +59,7 @@ struct FunctionWrapper : public ModulePass {
       for (uint32_t i = 0; i < ObfTimes && CS != nullptr; i++)
         CS = HandleCallSite(CS);
     return true;
-  } // End of runOnModule
+  } // End of transformModule
   CallSite *HandleCallSite(CallSite *CS) {
     Value *calledFunction = CS->getCalledFunction();
     if (calledFunction == nullptr)
@@ -151,11 +151,17 @@ struct FunctionWrapper : public ModulePass {
   }
 };
 
-ModulePass *createFunctionWrapperPass(bool flag) {
-  return new FunctionWrapper(flag);
-}
+
 } // namespace llvm
 
-char FunctionWrapper::ID = 0;
-INITIALIZE_PASS(FunctionWrapper, "funcwra", "Enable FunctionWrapper.", false,
-                false)
+
+
+PreservedAnalyses llvm::FunctionWrapperPass::run(Module &M, ModuleAnalysisManager &) {
+
+  FunctionWrapper Transform(Enabled);
+  Transform.transformModule(M);
+
+  // These transforms may edit globals as well as instructions. Do not retain
+  // cached module or function analyses across the transformation.
+  return PreservedAnalyses::none();
+}

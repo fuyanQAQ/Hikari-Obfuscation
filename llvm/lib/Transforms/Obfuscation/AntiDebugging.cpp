@@ -49,20 +49,20 @@ static cl::opt<uint32_t>
              cl::value_desc("Probability Rate"), cl::init(40), cl::Optional);
 
 namespace llvm {
-struct AntiDebugging : public ModulePass {
-  static char ID;
+struct AntiDebugging {
+
   bool flag;
   bool initialized;
   Triple triple;
-  AntiDebugging() : ModulePass(ID) {
+  AntiDebugging() {
     this->flag = true;
     this->initialized = false;
   }
-  AntiDebugging(bool flag) : ModulePass(ID) {
+  AntiDebugging(bool flag) {
     this->flag = flag;
     this->initialized = false;
   }
-  StringRef getPassName() const override { return "AntiDebugging"; }
+  StringRef getPassName() const { return "AntiDebugging"; }
   bool initialize(Module &M) {
     if (PreCompiledIRPath == "") {
       SmallString<32> Path;
@@ -114,7 +114,7 @@ struct AntiDebugging : public ModulePass {
     this->triple = Triple(M.getTargetTriple());
     return true;
   }
-  bool runOnModule(Module &M) override {
+  bool transformModule(Module &M) {
     if (ProbRate > 100) {
       errs() << "AntiDebugging application function percentage "
                 "-adb_prob=x must be 0 < x <= 100";
@@ -127,12 +127,12 @@ struct AntiDebugging : public ModulePass {
         if (!this->initialized)
           initialize(M);
         if (cryptoutils->get_range(100) <= ProbRate)
-          runOnFunction(F);
+          transformFunction(F);
       }
     }
     return true;
   }
-  bool runOnFunction(Function &F) {
+  bool transformFunction(Function &F) {
     BasicBlock *EntryBlock = &(F.getEntryBlock());
     // Now operate on Linked AntiDBGCallbacks
     Function *ADBCallBack = F.getParent()->getFunction("ADBCallBack");
@@ -265,10 +265,17 @@ struct AntiDebugging : public ModulePass {
   }
 };
 
-ModulePass *createAntiDebuggingPass(bool flag) {
-  return new AntiDebugging(flag);
-}
+
 } // namespace llvm
 
-char AntiDebugging::ID = 0;
-INITIALIZE_PASS(AntiDebugging, "adb", "Enable AntiDebugging.", false, false)
+
+
+PreservedAnalyses llvm::AntiDebuggingPass::run(Module &M, ModuleAnalysisManager &) {
+
+  AntiDebugging Transform(Enabled);
+  Transform.transformModule(M);
+
+  // These transforms may edit globals as well as instructions. Do not retain
+  // cached module or function analyses across the transformation.
+  return PreservedAnalyses::none();
+}

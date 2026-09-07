@@ -18,14 +18,12 @@ static cl::opt<uint32_t>
     ObfTimes("sub_loop",
              cl::desc("Choose how many time the -sub pass loops on a function"),
              cl::value_desc("number of times"), cl::init(1), cl::Optional);
-static uint32_t ObfTimesTemp = 1;
 
 static cl::opt<uint32_t>
     ObfProbRate("sub_prob",
                 cl::desc("Choose the probability [%] each instructions will be "
                          "obfuscated by the InstructionSubstitution pass"),
                 cl::value_desc("probability rate"), cl::init(50), cl::Optional);
-static uint32_t ObfProbRateTemp = 50;
 
 // Stats
 STATISTIC(Add, "Add substitued");
@@ -40,13 +38,13 @@ STATISTIC(Xor, "Xor substitued");
 
 namespace {
 
-struct Substitution : public FunctionPass {
-  static char ID; // Pass identification, replacement for typeid
+struct Substitution {
+  uint32_t ObfTimesTemp = 1;
+  uint32_t ObfProbRateTemp = 50;
   bool flag;
-  Substitution(bool flag) : Substitution() { this->flag = flag; }
-  Substitution() : FunctionPass(ID) { this->flag = true; }
+  explicit Substitution(bool flag) : flag(flag) {}
 
-  bool runOnFunction(Function &F) override {
+  bool run(Function &F) {
     if (!toObfuscateUint32Option(&F, "sub_loop", &ObfTimesTemp))
       ObfTimesTemp = ObfTimes;
     if (!toObfuscateUint32Option(&F, "sub_prob", &ObfProbRateTemp))
@@ -67,13 +65,13 @@ struct Substitution : public FunctionPass {
     // Do we obfuscate
     if (toObfuscate(flag, tmp, "sub")) {
       errs() << "Running Instruction Substitution On " << F.getName() << "\n";
-      substitute(tmp);
-      return true;
+      return substitute(tmp);
     }
 
     return false;
   };
   bool substitute(Function *f) {
+    bool Changed = false;
     // Loop for the number of time we run the pass on the function
     uint32_t times = ObfTimesTemp;
     do {
@@ -85,16 +83,19 @@ struct Substitution : public FunctionPass {
             // case BinaryOperator::FAdd:
             SubstituteImpl::substituteAdd(cast<BinaryOperator>(&inst));
             ++Add;
+            Changed = true;
             break;
           case BinaryOperator::Sub:
             // case BinaryOperator::FSub:
             SubstituteImpl::substituteSub(cast<BinaryOperator>(&inst));
             ++Sub;
+            Changed = true;
             break;
           case BinaryOperator::Mul:
             // case BinaryOperator::FMul:
             SubstituteImpl::substituteMul(cast<BinaryOperator>(&inst));
             ++Mul;
+            Changed = true;
             break;
           case BinaryOperator::UDiv:
           case BinaryOperator::SDiv:
@@ -118,28 +119,32 @@ struct Substitution : public FunctionPass {
           case Instruction::And:
             SubstituteImpl::substituteAnd(cast<BinaryOperator>(&inst));
             ++And;
+            Changed = true;
             break;
           case Instruction::Or:
             SubstituteImpl::substituteOr(cast<BinaryOperator>(&inst));
             ++Or;
+            Changed = true;
             break;
           case Instruction::Xor:
             SubstituteImpl::substituteXor(cast<BinaryOperator>(&inst));
             ++Xor;
+            Changed = true;
             break;
           default:
             break;
           } // End switch
         } // End isBinaryOp
     } while (--times); // for times
-    return true;
+    return Changed;
   }
 };
 } // namespace
 
-char Substitution::ID = 0;
-INITIALIZE_PASS(Substitution, "subobf", "Enable Instruction Substitution.",
-                false, false)
-FunctionPass *llvm::createSubstitutionPass(bool flag) {
-  return new Substitution(flag);
+PreservedAnalyses
+llvm::SubstitutionPass::run(Function &F, FunctionAnalysisManager &) {
+  if (F.isDeclaration())
+    return PreservedAnalyses::all();
+  return Substitution(Enabled).run(F) ? PreservedAnalyses::none()
+                                    : PreservedAnalyses::all();
 }

@@ -6,6 +6,7 @@
 
 namespace llvm {
 
+bool hasObfuscationSwiftError(const Function &F);
 void fixStack(Function *f);
 bool toObfuscate(bool flag, Function *f, std::string attribute);
 bool toObfuscateBoolOption(Function *f, std::string option, bool *val);

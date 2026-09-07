@@ -2,12 +2,16 @@
 #define _ANTI_CLASSDUMP_H_
 
 #include "llvm/IR/PassManager.h"
-#include "llvm/Pass.h"
 
 namespace llvm {
 
-ModulePass *createAntiClassDumpPass();
-void initializeAntiClassDumpPass(PassRegistry &Registry);
+class AntiClassDumpPass : public PassInfoMixin<AntiClassDumpPass> {
+  bool Enabled;
+public:
+  explicit AntiClassDumpPass(bool Enabled = true) : Enabled(Enabled) {}
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
+  static bool isRequired() { return true; }
+};
 
 } // namespace llvm
 

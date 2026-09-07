@@ -15,11 +15,15 @@
 #define _FLATTENING_H_
 
 #include "llvm/IR/PassManager.h"
-#include "llvm/Pass.h"
 
 namespace llvm {
-FunctionPass *createFlatteningPass(bool flag);
-void initializeFlatteningPass(PassRegistry &Registry);
+class FlatteningPass : public PassInfoMixin<FlatteningPass> {
+  bool Enabled;
+public:
+  explicit FlatteningPass(bool Enabled = true) : Enabled(Enabled) {}
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
+  static bool isRequired() { return true; }
+};
 
 } // namespace llvm
 

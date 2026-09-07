@@ -2,12 +2,17 @@
 #define _CONSTANT_ENCRYPTION_H_
 
 #include "llvm/IR/PassManager.h"
-#include "llvm/Pass.h"
 
 namespace llvm {
 
-ModulePass *createConstantEncryptionPass(bool flag);
-void initializeConstantEncryptionPass(PassRegistry &Registry);
+class ConstantEncryptionPass : public PassInfoMixin<ConstantEncryptionPass> {
+  bool Enabled;
+
+public:
+  explicit ConstantEncryptionPass(bool Enabled = true) : Enabled(Enabled) {}
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
+  static bool isRequired() { return true; }
+};
 
 } // namespace llvm
 

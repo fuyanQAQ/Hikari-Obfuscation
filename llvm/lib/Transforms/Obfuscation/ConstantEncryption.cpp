@@ -37,21 +37,18 @@ static cl::opt<bool>
                   cl::desc("Substitute xor operator of ConstantEncryption"),
                   cl::value_desc("Substitute xor operator"), cl::init(false),
                   cl::Optional);
-static bool SubstituteXorTemp = false;
 
 static cl::opt<uint32_t> SubstituteXorProb(
     "constenc_subxor_prob",
     cl::desc(
         "Choose the probability [%] each xor operator will be Substituted"),
     cl::value_desc("probability rate"), cl::init(40), cl::Optional);
-static uint32_t SubstituteXorProbTemp = 40;
 
 static cl::opt<bool>
     ConstToGV("constenc_togv",
               cl::desc("Replace ConstantInt with GlobalVariable"),
               cl::value_desc("ConstantInt to GlobalVariable"), cl::init(false),
               cl::Optional);
-static bool ConstToGVTemp = false;
 
 static cl::opt<uint32_t>
     ConstToGVProb("constenc_togv_prob",
@@ -59,23 +56,24 @@ static cl::opt<uint32_t>
                            "replaced with GlobalVariable"),
                   cl::value_desc("probability rate"), cl::init(50),
                   cl::Optional);
-static uint32_t ConstToGVProbTemp = 50;
 
 static cl::opt<uint32_t> ObfTimes(
     "constenc_times",
     cl::desc(
         "Choose how many time the ConstantEncryption pass loop on a function"),
     cl::value_desc("Number of Times"), cl::init(1), cl::Optional);
-static uint32_t ObfTimesTemp = 1;
 
 namespace llvm {
-struct ConstantEncryption : public ModulePass {
-  static char ID;
+struct ConstantEncryption {
+  bool SubstituteXorTemp = false;
+  uint32_t SubstituteXorProbTemp = 40;
+  bool ConstToGVTemp = false;
+  uint32_t ConstToGVProbTemp = 50;
+  uint32_t ObfTimesTemp = 1;
   bool flag;
   bool dispatchonce;
   std::unordered_set<GlobalVariable *> handled_gvs;
-  ConstantEncryption(bool flag) : ModulePass(ID) { this->flag = flag; }
-  ConstantEncryption() : ModulePass(ID) { this->flag = true; }
+  explicit ConstantEncryption(bool flag) : flag(flag) {}
   bool shouldEncryptConstant(Instruction *I) {
     if (isa<SwitchInst>(I) || isa<IntrinsicInst>(I) ||
         isa<GetElementPtrInst>(I) || isa<PHINode>(I) || I->isAtomic())
@@ -117,11 +115,14 @@ struct ConstantEncryption : public ModulePass {
       }
     return true;
   }
-  bool runOnModule(Module &M) override {
+  bool run(Module &M) {
+    bool MayHaveChanged = false;
     dispatchonce = M.getFunction("dispatch_once");
     for (Function &F : M)
       if (toObfuscate(flag, &F, "constenc") && !F.isPresplitCoroutine()) {
         errs() << "Running ConstantEncryption On " << F.getName() << "\n";
+        // Constant-expression lowering can change IR before option validation.
+        MayHaveChanged = true;
         FixFunctionConstantExpr(&F);
         if (!toObfuscateUint32Option(&F, "constenc_times", &ObfTimesTemp))
           ObfTimesTemp = ObfTimes;
@@ -134,14 +135,14 @@ struct ConstantEncryption : public ModulePass {
           SubstituteXorProbTemp = SubstituteXorProb;
         if (SubstituteXorProbTemp > 100) {
           errs() << "-constenc_subxor_prob=x must be 0 < x <= 100";
-          return false;
+          return MayHaveChanged;
         }
         if (!toObfuscateUint32Option(&F, "constenc_togv_prob",
                                      &ConstToGVProbTemp))
           ConstToGVProbTemp = ConstToGVProb;
         if (ConstToGVProbTemp > 100) {
           errs() << "-constenc_togv_prob=x must be 0 < x <= 100";
-          return false;
+          return MayHaveChanged;
         }
         uint32_t times = ObfTimesTemp;
         while (times) {
@@ -152,7 +153,7 @@ struct ConstantEncryption : public ModulePass {
           times--;
         }
       }
-    return true;
+    return MayHaveChanged;
   }
 
   bool isDispatchOnceToken(GlobalVariable *GV) {
@@ -381,10 +382,9 @@ struct ConstantEncryption : public ModulePass {
   }
 };
 
-ModulePass *createConstantEncryptionPass(bool flag) {
-  return new ConstantEncryption(flag);
+PreservedAnalyses
+ConstantEncryptionPass::run(Module &M, ModuleAnalysisManager &) {
+  return ConstantEncryption(Enabled).run(M) ? PreservedAnalyses::none()
+                                          : PreservedAnalyses::all();
 }
 } // namespace llvm
-char ConstantEncryption::ID = 0;
-INITIALIZE_PASS(ConstantEncryption, "constenc",
-                "Enable ConstantInt GV Encryption.", false, false)

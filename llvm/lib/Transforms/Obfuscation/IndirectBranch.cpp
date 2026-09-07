@@ -23,31 +23,35 @@ using namespace llvm;
 static cl::opt<bool>
     UseStack("indibran-use-stack", cl::init(true), cl::NotHidden,
              cl::desc("[IndirectBranch]Stack-based indirect jumps"));
-static bool UseStackTemp = true;
 
 static cl::opt<bool>
     EncryptJumpTarget("indibran-enc-jump-target", cl::init(false),
                       cl::NotHidden,
                       cl::desc("[IndirectBranch]Encrypt jump target"));
-static bool EncryptJumpTargetTemp = false;
 
 namespace llvm {
-struct IndirectBranch : public FunctionPass {
-  static char ID;
+struct IndirectBranch {
+  bool UseStackTemp = true;
+  bool EncryptJumpTargetTemp = false;
   bool flag;
   bool initialized;
   std::unordered_map<BasicBlock *, unsigned long long> indexmap;
   std::unordered_map<Function *, ConstantInt *> encmap;
   std::unordered_set<Function *> to_obf_funcs;
-  IndirectBranch() : FunctionPass(ID) {
-    this->flag = true;
-    this->initialized = false;
-  }
-  IndirectBranch(bool flag) : FunctionPass(ID) {
+  explicit IndirectBranch(bool flag) {
     this->flag = flag;
     this->initialized = false;
   }
-  StringRef getPassName() const override { return "IndirectBranch"; }
+  static bool hasSwiftError(const Function &F) {
+    for (const Argument &A : F.args())
+      if (A.hasSwiftErrorAttr())
+        return true;
+    for (const Instruction &I : instructions(F))
+      if (const auto *AI = dyn_cast<AllocaInst>(&I))
+        if (AI->isSwiftError())
+          return true;
+    return false;
+  }
   bool initialize(Module &M) {
     PassBuilder PB;
     FunctionAnalysisManager FAM;
@@ -58,7 +62,8 @@ struct IndirectBranch : public FunctionPass {
     SmallVector<Constant *, 32> BBs;
     unsigned long long i = 0;
     for (Function &F : M) {
-      if (!toObfuscate(flag, &F, "indibr"))
+      if (F.isDeclaration() || hasSwiftError(F) ||
+          !toObfuscate(flag, &F, "indibr"))
         continue;
       else
         to_obf_funcs.insert(&F);
@@ -103,7 +108,7 @@ struct IndirectBranch : public FunctionPass {
     this->initialized = true;
     return true;
   }
-  bool runOnFunction(Function &Func) override {
+  bool transformFunction(Function &Func) {
     Module *M = Func.getParent();
     if (!this->initialized)
       initialize(*M);
@@ -111,6 +116,9 @@ struct IndirectBranch : public FunctionPass {
         to_obf_funcs.end())
       return false;
     errs() << "Running IndirectBranch On " << Func.getName() << "\n";
+    if (!toObfuscateBoolOption(&Func, "indibran_use_stack", &UseStackTemp))
+      UseStackTemp = UseStack;
+    EncryptJumpTargetTemp = encmap.count(&Func) != 0;
     SmallVector<BranchInst *, 32> BIs;
     for (Instruction &Inst : instructions(Func))
       if (BranchInst *BI = dyn_cast<BranchInst>(&Inst))
@@ -273,8 +281,13 @@ struct IndirectBranch : public FunctionPass {
 };
 } // namespace llvm
 
-FunctionPass *llvm::createIndirectBranchPass(bool flag) {
-  return new IndirectBranch(flag);
+PreservedAnalyses
+llvm::IndirectBranchPass::run(Module &M, ModuleAnalysisManager &) {
+  IndirectBranch Transform(Enabled);
+  Transform.initialize(M);
+  for (Function &F : M)
+    if (Transform.to_obf_funcs.count(&F))
+      Transform.transformFunction(F);
+  return Transform.to_obf_funcs.empty() ? PreservedAnalyses::all()
+                                       : PreservedAnalyses::none();
 }
-char IndirectBranch::ID = 0;
-INITIALIZE_PASS(IndirectBranch, "indibran", "IndirectBranching", false, false)

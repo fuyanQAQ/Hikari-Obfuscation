@@ -11,16 +11,14 @@ using namespace llvm;
 
 static cl::opt<uint32_t> SplitNum("split_num", cl::init(2),
                                   cl::desc("Split <split_num> time each BB"));
-static uint32_t SplitNumTemp = 2;
 
 namespace {
-struct SplitBasicBlock : public FunctionPass {
-  static char ID; // Pass identification, replacement for typeid
+struct SplitBasicBlock {
+  uint32_t SplitNumTemp = 2;
   bool flag;
-  SplitBasicBlock() : FunctionPass(ID) { this->flag = true; }
-  SplitBasicBlock(bool flag) : FunctionPass(ID) { this->flag = flag; }
+  explicit SplitBasicBlock(bool flag) : flag(flag) {}
 
-  bool runOnFunction(Function &F) override {
+  bool run(Function &F) {
     if (!toObfuscateUint32Option(&F, "split_num", &SplitNumTemp))
       SplitNumTemp = SplitNum;
 
@@ -35,12 +33,13 @@ struct SplitBasicBlock : public FunctionPass {
     // Do we obfuscate
     if (toObfuscate(flag, &F, "split")) {
       errs() << "Running BasicBlockSplit On " << F.getName() << "\n";
-      split(&F);
+      return split(&F);
     }
 
-    return true;
+    return false;
   }
-  void split(Function *F) {
+  bool split(Function *F) {
+    bool Changed = false;
     SmallVector<BasicBlock *, 16> origBB;
     size_t split_ctr = 0;
 
@@ -93,8 +92,10 @@ struct SplitBasicBlock : public FunctionPass {
 
         curr_bb_offset = curr_bb_offset->splitBasicBlock(
             curr_bb_it, curr_bb_offset->getName() + ".split");
+        Changed = true;
       }
     }
+    return Changed;
   }
 
   bool containsPHI(BasicBlock *BB) {
@@ -120,10 +121,10 @@ struct SplitBasicBlock : public FunctionPass {
 };
 } // namespace
 
-char SplitBasicBlock::ID = 0;
-INITIALIZE_PASS(SplitBasicBlock, "splitobf", "Enable BasicBlockSpliting.",
-                false, false)
-
-FunctionPass *llvm::createSplitBasicBlockPass(bool flag) {
-  return new SplitBasicBlock(flag);
+PreservedAnalyses
+llvm::SplitBasicBlocksPass::run(Function &F, FunctionAnalysisManager &) {
+  if (F.isDeclaration())
+    return PreservedAnalyses::all();
+  return SplitBasicBlock(Enabled).run(F) ? PreservedAnalyses::none()
+                                       : PreservedAnalyses::all();
 }

@@ -16,12 +16,16 @@
 #define _BOGUSCONTROLFLOW_H_
 
 #include "llvm/IR/PassManager.h"
-#include "llvm/Pass.h"
 
 namespace llvm {
 
-FunctionPass *createBogusControlFlowPass(bool flag);
-void initializeBogusControlFlowPass(PassRegistry &Registry);
+class BogusControlFlowPass : public PassInfoMixin<BogusControlFlowPass> {
+  bool Enabled;
+public:
+  explicit BogusControlFlowPass(bool Enabled = true) : Enabled(Enabled) {}
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
+  static bool isRequired() { return true; }
+};
 
 } // namespace llvm
 

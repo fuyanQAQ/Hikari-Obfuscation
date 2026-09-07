@@ -2,12 +2,16 @@
 #define _INDIRECT_BRANCH_H_
 
 #include "llvm/IR/PassManager.h"
-#include "llvm/Pass.h"
 
 namespace llvm {
 
-FunctionPass *createIndirectBranchPass(bool flag);
-void initializeIndirectBranchPass(PassRegistry &Registry);
+class IndirectBranchPass : public PassInfoMixin<IndirectBranchPass> {
+  bool Enabled;
+public:
+  explicit IndirectBranchPass(bool Enabled = true) : Enabled(Enabled) {}
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
+  static bool isRequired() { return true; }
+};
 
 } // namespace llvm
 

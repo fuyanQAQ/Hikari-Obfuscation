@@ -20,16 +20,7 @@
 
 namespace llvm {
 
-class ObfuscationPass : public PassInfoMixin<ObfuscationPass> {
-public:
-  ObfuscationPass() {}
-  PreservedAnalyses run(Module &M, ModuleAnalysisManager &MAM);
-  static bool isRequired() { return true; }
-};
-
 void addObfuscationPipeline(ModulePassManager &MPM);
-ModulePass *createObfuscationLegacyPass();
-void initializeObfuscationPass(PassRegistry &Registry);
 
 } // namespace llvm
 

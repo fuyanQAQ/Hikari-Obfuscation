@@ -38,22 +38,22 @@ static cl::opt<std::string>
                      cl::desc("FunctionCallObfuscate Configuration Path"),
                      cl::value_desc("filename"), cl::init("+-x/"));
 namespace llvm {
-struct FunctionCallObfuscate : public FunctionPass {
-  static char ID;
+struct FunctionCallObfuscate {
+
   nlohmann::json Configuration;
   bool flag;
   bool initialized;
   bool opaquepointers;
   Triple triple;
-  FunctionCallObfuscate() : FunctionPass(ID) {
+  FunctionCallObfuscate() {
     this->flag = true;
     this->initialized = false;
   }
-  FunctionCallObfuscate(bool flag) : FunctionPass(ID) {
+  FunctionCallObfuscate(bool flag) {
     this->flag = flag;
     this->initialized = false;
   }
-  StringRef getPassName() const override { return "FunctionCallObfuscate"; }
+  StringRef getPassName() const { return "FunctionCallObfuscate"; }
   bool initialize(Module &M) {
     // Basic Defs
     if (SymbolConfigPath == "+-x/") {
@@ -255,7 +255,7 @@ struct FunctionCallObfuscate : public FunctionPass {
       }
     }
   }
-  bool runOnFunction(Function &F) override {
+  bool transformFunction(Function &F) {
     // Construct Function Prototypes
     if (!toObfuscate(flag, &F, "fco"))
       return false;
@@ -355,10 +355,21 @@ struct FunctionCallObfuscate : public FunctionPass {
     return true;
   }
 };
-FunctionPass *createFunctionCallObfuscatePass(bool flag) {
-  return new FunctionCallObfuscate(flag);
-}
+
 } // namespace llvm
-char FunctionCallObfuscate::ID = 0;
-INITIALIZE_PASS(FunctionCallObfuscate, "fcoobf",
-                "Enable Function CallSite Obfuscation.", false, false)
+
+
+PreservedAnalyses llvm::FunctionCallObfuscatePass::run(Module &M, ModuleAnalysisManager &) {
+
+  FunctionCallObfuscate Transform(Enabled);
+  SmallVector<Function *, 32> Functions;
+  for (Function &F : M)
+    if (!F.isDeclaration() && !hasObfuscationSwiftError(F))
+      Functions.push_back(&F);
+  for (Function *F : Functions)
+    Transform.transformFunction(*F);
+
+  // These transforms may edit globals as well as instructions. Do not retain
+  // cached module or function analyses across the transformation.
+  return PreservedAnalyses::none();
+}

@@ -16,12 +16,17 @@
 #define _SUBSTITUTIONS_H_
 
 #include "llvm/IR/PassManager.h"
-#include "llvm/Pass.h"
 
 namespace llvm {
 
-FunctionPass *createSubstitutionPass(bool flag);
-void initializeSubstitutionPass(PassRegistry &Registry);
+class SubstitutionPass : public PassInfoMixin<SubstitutionPass> {
+  bool Enabled;
+
+public:
+  explicit SubstitutionPass(bool Enabled = true) : Enabled(Enabled) {}
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
+  static bool isRequired() { return true; }
+};
 
 } // namespace llvm
 

@@ -57,34 +57,34 @@ static cl::opt<std::string>
 
 static cl::opt<bool> CheckInlineHook("ah_inline", cl::init(true), cl::NotHidden,
                                      cl::desc("Check Inline Hook for AArch64"));
-static bool CheckInlineHookTemp = true;
 
 static cl::opt<bool>
     CheckObjectiveCRuntimeHook("ah_objcruntime", cl::init(true), cl::NotHidden,
                                cl::desc("Check Objective-C Runtime Hook"));
-static bool CheckObjectiveCRuntimeHookTemp = true;
 
 static cl::opt<bool> AntiRebindSymbol("ah_antirebind", cl::init(false),
                                       cl::NotHidden,
                                       cl::desc("Make fishhook unavailable"));
-static bool AntiRebindSymbolTemp = false;
 
 namespace llvm {
-struct AntiHook : public ModulePass {
-  static char ID;
+struct AntiHook {
+  bool CheckInlineHookTemp = true;
+  bool CheckObjectiveCRuntimeHookTemp = true;
+  bool AntiRebindSymbolTemp = false;
+
   bool flag;
   bool initialized;
   bool opaquepointers;
   Triple triple;
-  AntiHook() : ModulePass(ID) {
+  AntiHook() {
     this->flag = true;
     this->initialized = false;
   }
-  AntiHook(bool flag) : ModulePass(ID) {
+  AntiHook(bool flag) {
     this->flag = flag;
     this->initialized = false;
   }
-  StringRef getPassName() const override { return "AntiHook"; }
+  StringRef getPassName() const { return "AntiHook"; }
   bool initialize(Module &M) {
     this->triple = Triple(M.getTargetTriple());
     if (PreCompiledIRPath == "") {
@@ -146,7 +146,7 @@ struct AntiHook : public ModulePass {
     return true;
   }
 
-  bool runOnModule(Module &M) override {
+  bool transformModule(Module &M) {
     for (Function &F : M) {
       if (toObfuscate(flag, &F, "antihook")) {
         errs() << "Running AntiHooking On " << F.getName() << "\n";
@@ -255,7 +255,7 @@ struct AntiHook : public ModulePass {
       }
     }
     return true;
-  } // End runOnFunction
+  } // End transformFunction
 
   void HandleInlineHookAArch64(Function *F) {
     BasicBlock *A = &(F->getEntryBlock());
@@ -374,6 +374,15 @@ struct AntiHook : public ModulePass {
 };
 } // namespace llvm
 
-ModulePass *llvm::createAntiHookPass(bool flag) { return new AntiHook(flag); }
-char AntiHook::ID = 0;
-INITIALIZE_PASS(AntiHook, "antihook", "AntiHook", false, false)
+
+
+
+PreservedAnalyses llvm::AntiHookPass::run(Module &M, ModuleAnalysisManager &) {
+
+  AntiHook Transform(Enabled);
+  Transform.transformModule(M);
+
+  // These transforms may edit globals as well as instructions. Do not retain
+  // cached module or function analyses across the transformation.
+  return PreservedAnalyses::none();
+}

@@ -41,14 +41,14 @@ static cl::opt<bool>
     RenameMethodIMP("acd-rename-methodimp", cl::init(false), cl::NotHidden,
                     cl::desc("[AntiClassDump]Rename methods imp"));
 namespace llvm {
-struct AntiClassDump : public ModulePass {
-  static char ID;
+struct AntiClassDump {
+
   bool appleptrauth;
   bool opaquepointers;
   Triple triple;
-  AntiClassDump() : ModulePass(ID) {}
-  StringRef getPassName() const override { return "AntiClassDump"; }
-  bool doInitialization(Module &M) override {
+  AntiClassDump() {}
+  StringRef getPassName() const { return "AntiClassDump"; }
+  bool initialize(Module &M) {
     // Basic Defs
     triple = Triple(M.getTargetTriple());
     if (triple.getVendor() != Triple::VendorType::Apple) {
@@ -89,7 +89,7 @@ struct AntiClassDump : public ModulePass {
 #endif
     return true;
   }
-  bool runOnModule(Module &M) override {
+  bool transformModule(Module &M) {
     errs() << "Running AntiClassDump On " << M.getSourceFileName() << "\n";
     SmallVector<GlobalVariable *, 32> OLCGVs;
     for (GlobalVariable &GV : M.globals()) {
@@ -182,7 +182,7 @@ struct AntiClassDump : public ModulePass {
       }
     }
     return true;
-  } // runOnModule
+  } // transformModule
   std::unordered_map<std::string, Value *>
   splitclass_ro_t(ConstantStruct *class_ro,
                   Module *M) { // Split a class_ro_t structure
@@ -594,6 +594,19 @@ struct AntiClassDump : public ModulePass {
   }
 };
 } // namespace llvm
-ModulePass *llvm::createAntiClassDumpPass() { return new AntiClassDump(); }
-char AntiClassDump::ID = 0;
-INITIALIZE_PASS(AntiClassDump, "acd", "Enable Anti-ClassDump.", false, false)
+
+
+
+PreservedAnalyses llvm::AntiClassDumpPass::run(Module &M, ModuleAnalysisManager &) {
+
+  if (!Enabled)
+    return PreservedAnalyses::all();
+  AntiClassDump Transform;
+  if (!Transform.initialize(M))
+    return PreservedAnalyses::none();
+  Transform.transformModule(M);
+
+  // These transforms may edit globals as well as instructions. Do not retain
+  // cached module or function analyses across the transformation.
+  return PreservedAnalyses::none();
+}

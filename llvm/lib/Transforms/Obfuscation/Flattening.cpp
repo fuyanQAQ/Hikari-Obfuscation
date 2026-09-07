@@ -12,23 +12,19 @@
 using namespace llvm;
 
 namespace {
-struct Flattening : public FunctionPass {
-  static char ID; // Pass identification, replacement for typeid
+struct Flattening {
+
   bool flag;
-  Flattening() : FunctionPass(ID) { this->flag = true; }
-  Flattening(bool flag) : FunctionPass(ID) { this->flag = flag; }
-  bool runOnFunction(Function &F) override;
+  Flattening() { this->flag = true; }
+  Flattening(bool flag) { this->flag = flag; }
+  bool transformFunction(Function &F);
   void flatten(Function *f);
 };
 } // namespace
 
-char Flattening::ID = 0;
-FunctionPass *llvm::createFlatteningPass(bool flag) {
-  return new Flattening(flag);
-}
-INITIALIZE_PASS(Flattening, "cffobf", "Enable Control Flow Flattening.", false,
-                false)
-bool Flattening::runOnFunction(Function &F) {
+
+
+bool Flattening::transformFunction(Function &F) {
   Function *tmp = &F;
   // Do we obfuscate
   if (toObfuscate(flag, tmp, "fla") && !F.isPresplitCoroutine()) {
@@ -75,6 +71,9 @@ void Flattening::flatten(Function *f) {
   if (origBB.size() <= 1)
     return;
 
+  // Demote PHIs while their original predecessor edges still exist.
+  fixStack(f);
+
   // Remove first BB
   origBB.erase(origBB.begin());
 
@@ -102,6 +101,10 @@ void Flattening::flatten(Function *f) {
 
   // Remove jump
   Instruction *oldTerm = insert->getTerminator();
+  BasicBlock *InitialSuccessor = oldTerm->getSuccessor(0);
+  auto InitialIt = llvm::find(origBB, InitialSuccessor);
+  assert(InitialIt != origBB.end() && "Entry successor must be dispatched");
+  unsigned InitialCase = std::distance(origBB.begin(), InitialIt);
 
   // Create switch variable and set as it
   switchVar = new AllocaInst(Type::getInt32Ty(f->getContext()),
@@ -114,7 +117,7 @@ void Flattening::flatten(Function *f) {
   oldTerm->eraseFromParent();
 
   new StoreInst(ConstantInt::get(Type::getInt32Ty(f->getContext()),
-                                 cryptoutils->scramble32(0, scrambling_key)),
+                                 cryptoutils->scramble32(InitialCase, scrambling_key)),
                 switchVar, insert);
   new StoreInst(switchVar, switchVarAddr, insert);
 
@@ -232,4 +235,19 @@ void Flattening::flatten(Function *f) {
   errs() << "Fixing Stack\n";
   fixStack(f);
   errs() << "Fixed Stack\n";
+}
+
+PreservedAnalyses llvm::FlatteningPass::run(Module &M, ModuleAnalysisManager &) {
+
+  Flattening Transform(Enabled);
+  SmallVector<Function *, 32> Functions;
+  for (Function &F : M)
+    if (!F.isDeclaration() && !hasObfuscationSwiftError(F))
+      Functions.push_back(&F);
+  for (Function *F : Functions)
+    Transform.transformFunction(*F);
+
+  // These transforms may edit globals as well as instructions. Do not retain
+  // cached module or function analyses across the transformation.
+  return PreservedAnalyses::none();
 }
