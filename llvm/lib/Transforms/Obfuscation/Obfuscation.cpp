@@ -88,7 +88,7 @@ public:
     FunctionPassManager FPM;
     FPM.addPass(PassT(Enabled));
     for (Function &F : M)
-      if (!F.isDeclaration() && !hasObfuscationSwiftError(F))
+      if (!F.isDeclaration())
         FPM.run(F, FAM);
     return PreservedAnalyses::none();
   }

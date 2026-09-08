@@ -19,7 +19,6 @@
 #include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Obfuscation/Utils.h"
-#include "llvm/Transforms/Obfuscation/compat/CallSite.h"
 #include <fstream>
 #include <set>
 
@@ -43,7 +42,6 @@ struct FunctionCallObfuscate {
   nlohmann::json Configuration;
   bool flag;
   bool initialized;
-  bool opaquepointers;
   Triple triple;
   FunctionCallObfuscate() {
     this->flag = true;
@@ -56,203 +54,113 @@ struct FunctionCallObfuscate {
   StringRef getPassName() const { return "FunctionCallObfuscate"; }
   bool initialize(Module &M) {
     // Basic Defs
-    if (SymbolConfigPath == "+-x/") {
+    std::string ConfigPath = SymbolConfigPath;
+    if (ConfigPath == "+-x/") {
       SmallString<32> Path;
       if (sys::path::home_directory(Path)) { // Stolen from LineEditor.cpp
         sys::path::append(Path, "Hikari", "SymbolConfig.json");
-        SymbolConfigPath = Path.c_str();
+        ConfigPath = Path.str().str();
       }
     }
-    std::ifstream infile(SymbolConfigPath);
+    std::ifstream infile(ConfigPath);
     if (infile.good()) {
-      errs() << "Loading Symbol Configuration From:" << SymbolConfigPath
+      errs() << "Loading Symbol Configuration From:" << ConfigPath
              << "\n";
-      infile >> this->Configuration;
+      Configuration = nlohmann::json::parse(infile, nullptr, false);
+      if (!Configuration.is_object()) {
+        errs() << "[FunctionCallObfuscate] Invalid configuration; "
+                  "expected an object mapping symbols to strings\n";
+        Configuration = nlohmann::json::object();
+      }
     } else {
-      errs() << "Failed To Load Symbol Configuration From:" << SymbolConfigPath
+      errs() << "Failed To Load Symbol Configuration From:" << ConfigPath
              << "\n";
     }
     this->triple = Triple(M.getTargetTriple());
-    if (triple.getVendor() == Triple::VendorType::Apple) {
-      Type *Int8PtrTy = Type::getInt8Ty(M.getContext())->getPointerTo();
-      // Generic ObjC Runtime Declarations
-      FunctionType *IMPType =
-          FunctionType::get(Int8PtrTy, {Int8PtrTy, Int8PtrTy}, true);
-      PointerType *IMPPointerType = PointerType::get(IMPType, 0);
-      FunctionType *class_replaceMethod_type = FunctionType::get(
-          IMPPointerType, {Int8PtrTy, Int8PtrTy, IMPPointerType, Int8PtrTy},
-          false);
-      M.getOrInsertFunction("class_replaceMethod", class_replaceMethod_type);
-      FunctionType *sel_registerName_type =
-          FunctionType::get(Int8PtrTy, {Int8PtrTy}, false);
-      M.getOrInsertFunction("sel_registerName", sel_registerName_type);
-      FunctionType *objc_getClass_type =
-          FunctionType::get(Int8PtrTy, {Int8PtrTy}, false);
-      M.getOrInsertFunction("objc_getClass", objc_getClass_type);
-      M.getOrInsertFunction("objc_getMetaClass", objc_getClass_type);
-      FunctionType *class_getName_Type =
-          FunctionType::get(Int8PtrTy, {Int8PtrTy}, false);
-      M.getOrInsertFunction("class_getName", class_getName_Type);
-      FunctionType *objc_getMetaClass_Type =
-          FunctionType::get(Int8PtrTy, {Int8PtrTy}, false);
-      M.getOrInsertFunction("objc_getMetaClass", objc_getMetaClass_Type);
-    }
     this->initialized = true;
-#if LLVM_VERSION_MAJOR >= 17
-    this->opaquepointers = true;
-#else
-    this->opaquepointers = !M.getContext().supportsTypedPointers();
-#endif
     return true;
   }
 
-  bool OnlyUsedByCompilerUsed(GlobalVariable *GV) {
-    if (GV->getNumUses() == 1) {
-      User *U = GV->user_back();
-      if (U->getNumUses() == 1) {
-        if (GlobalVariable *GVU = dyn_cast<GlobalVariable>(U->user_back())) {
-          if (GVU->getName() == "llvm.compiler.used")
-            return true;
-        }
-      }
-    }
-    return false;
-  }
-
   void HandleObjC(Function *F) {
-    SmallPtrSet<GlobalVariable *, 8> objcclassgv, objcselgv, selnamegv;
-    bool compilerUsedChanged = false;
-    for (Instruction &I : instructions(F))
-      for (Value *Op : I.operands())
-        if (GlobalVariable *G =
-                dyn_cast<GlobalVariable>(Op->stripPointerCasts())) {
-          if (!G->hasName() || !G->hasInitializer() ||
-              !G->getSection().contains("objc"))
-            continue;
-#if LLVM_VERSION_MAJOR >= 18
-          if (G->getName().starts_with("OBJC_CLASSLIST_REFERENCES"))
-            objcclassgv.insert(G);
-          else if (G->getName().starts_with("OBJC_SELECTOR_REFERENCES"))
-#else
-          if (G->getName().startswith("OBJC_CLASSLIST_REFERENCES"))
-            objcclassgv.insert(G);
-          else if (G->getName().startswith("OBJC_SELECTOR_REFERENCES"))
-#endif
-            objcselgv.insert(G);
-        }
+    if (!triple.isOSDarwin())
+      return;
+    // Runtime registration is not a pure load. Retain functions whose
+    // inferred contracts would be invalidated by adding a runtime call.
+    if (F->getMemoryEffects() != MemoryEffects::unknown() ||
+        F->hasFnAttribute(Attribute::NoSync) ||
+        F->hasFnAttribute(Attribute::NoFree) ||
+        F->hasFnAttribute(Attribute::NoCallback) ||
+        F->hasFnAttribute(Attribute::WillReturn) ||
+        F->hasFnAttribute(Attribute::Speculatable))
+      return;
+    for (BasicBlock &BB : *F)
+      if (BB.isEHPad())
+        return;
     Module *M = F->getParent();
-    SmallVector<Instruction *, 8> toErase;
-    for (GlobalVariable *GV : objcclassgv) {
-      // Iterate all CLASSREF uses and replace with objc_getClass() call
-      // Strings are encrypted in other passes
-      std::string className = GV->getInitializer()->getName().str();
-      className.replace(className.find("OBJC_CLASS_$_"),
-                        strlen("OBJC_CLASS_$_"), "");
-      for (User *U : GV->users())
-        if (Instruction *I = dyn_cast<Instruction>(U)) {
-          IRBuilder<> builder(I);
-          Function *objc_getClass_Func =
-              cast<Function>(M->getFunction("objc_getClass"));
-          Value *newClassName =
-              builder.CreateGlobalStringPtr(StringRef(className));
-          CallInst *CI = builder.CreateCall(objc_getClass_Func, {newClassName});
-          // We need to bitcast it back to avoid IRVerifier
-          Value *BCI = builder.CreateBitCast(CI, I->getType());
-          I->replaceAllUsesWith(BCI);
-          toErase.emplace_back(I); // We cannot erase it directly or we will
-                                   // have problems releasing the IRBuilder.
-        }
+    Type *PtrTy = PointerType::get(M->getContext(), 0);
+    FunctionType *RegisterTy = FunctionType::get(PtrTy, {PtrTy}, false);
+    if (GlobalValue *Existing = M->getNamedValue("sel_registerName")) {
+      auto *Runtime = dyn_cast<Function>(Existing);
+      if (!Runtime || !Runtime->isDeclaration() ||
+          Runtime->getFunctionType() != RegisterTy ||
+          Runtime->getCallingConv() != CallingConv::C)
+        return;
     }
-    for (GlobalVariable *GV : objcselgv) {
-      // Selector Convert
-      GlobalVariable *selgv = dyn_cast<GlobalVariable>(
-          opaquepointers
-              ? GV->getInitializer()
-              : cast<ConstantExpr>(GV->getInitializer())->getOperand(0));
-      selnamegv.insert(selgv);
-      ConstantDataArray *CDA =
-          dyn_cast<ConstantDataArray>(selgv->getInitializer());
-      StringRef SELName = CDA->getAsString(); // This is REAL Selector Name
-      for (User *U : GV->users())
-        if (Instruction *I = dyn_cast<Instruction>(U)) {
-          IRBuilder<> builder(I);
-          Function *sel_registerName_Func =
-              cast<Function>(M->getFunction("sel_registerName"));
-          Value *newGlobalSELName = builder.CreateGlobalStringPtr(SELName);
-          CallInst *CI =
-              builder.CreateCall(sel_registerName_Func, {newGlobalSELName});
-          // We need to bitcast it back to avoid IRVerifier
-          Value *BCI = builder.CreateBitCast(CI, I->getType());
-          I->replaceAllUsesWith(BCI);
-          toErase.emplace_back(I); // We cannot erase it directly or we will
-                                   // have problems releasing the IRBuilder.
-        }
-    }
-    for (Instruction *I : toErase)
-      I->eraseFromParent();
-    for (GlobalVariable *GV : objcclassgv) {
-      GV->removeDeadConstantUsers();
-      if (OnlyUsedByCompilerUsed(GV)) {
-        compilerUsedChanged = true;
-        GV->replaceAllUsesWith(Constant::getNullValue(GV->getType()));
-      }
-      if (GV->getNumUses() == 0) {
-        GV->dropAllReferences();
-        GV->eraseFromParent();
+    SmallVector<LoadInst *, 16> Loads;
+    for (Instruction &I : instructions(F))
+      if (auto *Load = dyn_cast<LoadInst>(&I))
+        Loads.push_back(Load);
+    for (LoadInst *Load : Loads) {
+      if (!Load->isSimple() || Load->getType() != PtrTy)
         continue;
+      auto *Ref = dyn_cast<GlobalVariable>(Load->getPointerOperand());
+      if (!Ref || !Ref->hasInitializer() || Ref->isThreadLocal() ||
+          Ref->isExternallyInitialized() || !Ref->hasLocalLinkage() ||
+          Ref->getAddressSpace() != 0 ||
+          Ref->getValueType() != PtrTy ||
+          !Ref->getName().starts_with("OBJC_SELECTOR_REFERENCES") ||
+          !Ref->getSection().contains(",__objc_selrefs"))
+        continue;
+      // Retain class references and all metadata roots. Class symbol names
+      // alone do not establish their runtime names or weak-import semantics.
+      bool OnlyLoads = true;
+      for (User *U : Ref->users()) {
+        if (auto *OtherLoad = dyn_cast<LoadInst>(U)) {
+          OnlyLoads &= OtherLoad->isSimple() &&
+                       OtherLoad->getPointerOperand() == Ref &&
+                       OtherLoad->getType() == PtrTy;
+          continue;
+        }
+        // The standard metadata retention arrays are not address escapes.
+        auto *Array = dyn_cast<ConstantArray>(U);
+        if (!Array || Array->use_empty()) {
+          OnlyLoads = false;
+          break;
+        }
+        for (User *Root : Array->users()) {
+          auto *GV = dyn_cast<GlobalVariable>(Root);
+          OnlyLoads &= GV && (GV->getName() == "llvm.compiler.used" ||
+                              GV->getName() == "llvm.used");
+        }
       }
-    }
-    for (GlobalVariable *GV : objcselgv) {
-      GV->removeDeadConstantUsers();
-      if (OnlyUsedByCompilerUsed(GV)) {
-        compilerUsedChanged = true;
-        GV->replaceAllUsesWith(Constant::getNullValue(GV->getType()));
-      }
-      if (GV->getNumUses() == 0) {
-        GV->dropAllReferences();
-        GV->eraseFromParent();
-      }
-    }
-    for (GlobalVariable *GV : selnamegv) {
-      GV->removeDeadConstantUsers();
-      if (OnlyUsedByCompilerUsed(GV)) {
-        compilerUsedChanged = true;
-        GV->replaceAllUsesWith(Constant::getNullValue(GV->getType()));
-      }
-      if (GV->getNumUses() == 0) {
-        GV->dropAllReferences();
-        GV->eraseFromParent();
-      }
-    }
-    // Fixup llvm.compiler.used, so Verifier won't emit errors
-    if (compilerUsedChanged) {
-      GlobalVariable *CompilerUsedGV =
-          F->getParent()->getGlobalVariable("llvm.compiler.used");
-      if (!CompilerUsedGV)
-        return;
-      ConstantArray *CompilerUsed =
-          dyn_cast<ConstantArray>(CompilerUsedGV->getInitializer());
-      if (!CompilerUsed) {
-        CompilerUsedGV->dropAllReferences();
-        CompilerUsedGV->eraseFromParent();
-        return;
-      }
-      std::vector<Constant *> elements = {};
-      for (unsigned int i = 0; i < CompilerUsed->getNumOperands(); i++) {
-        Constant *Op =
-            CompilerUsed->getAggregateElement(i);
-        if (!Op->isNullValue())
-          elements.emplace_back(Op);
-      }
-      if (elements.size()) {
-        ConstantArray *NewCA = cast<ConstantArray>(
-            ConstantArray::get(CompilerUsed->getType(), elements));
-        CompilerUsedGV->setInitializer(NewCA);
-      }
-      else {
-        CompilerUsedGV->dropAllReferences();
-        CompilerUsedGV->eraseFromParent();
-      }
+      if (!OnlyLoads)
+        continue;
+      auto *Name = dyn_cast<GlobalVariable>(
+          Ref->getInitializer()->stripPointerCasts());
+      if (!Name || !Name->hasInitializer() || !Name->isConstant() ||
+          !Name->hasLocalLinkage() || Name->isThreadLocal() ||
+          Name->isExternallyInitialized() || Name->getAddressSpace() != 0)
+        continue;
+      auto *Bytes = dyn_cast<ConstantDataArray>(Name->getInitializer());
+      if (!Bytes || !Bytes->isCString() || Bytes->getAsCString().empty())
+        continue;
+      IRBuilder<> Builder(Load);
+      Value *Text = Builder.CreateGlobalString(Bytes->getAsCString());
+      auto *Call = Builder.CreateCall(
+          M->getOrInsertFunction("sel_registerName", RegisterTy), {Text});
+      Call->setDebugLoc(Load->getDebugLoc());
+      Load->replaceAllUsesWith(Call);
+      Load->eraseFromParent();
     }
   }
   bool transformFunction(Function &F) {
@@ -267,7 +175,6 @@ struct FunctionCallObfuscate {
       errs() << "Unsupported Target Triple: " << M->getTargetTriple().str() << "\n";
       return false;
     }
-    FixFunctionConstantExpr(&F);
     HandleObjC(&F);
     Type *Int32Ty = Type::getInt32Ty(M->getContext());
     Type *Int8PtrTy = Type::getInt8Ty(M->getContext())->getPointerTo();
@@ -277,30 +184,48 @@ struct FunctionCallObfuscate {
         false); // int has a length of 32 on both 32/64bit platform
     FunctionType *dlsym_type =
         FunctionType::get(Int8PtrTy, {Int8PtrTy, Int8PtrTy}, false);
-    Function *dlopen_decl = cast<Function>(
-        M->getOrInsertFunction("dlopen", dlopen_type).getCallee());
-    Function *dlsym_decl =
-        cast<Function>(M->getOrInsertFunction("dlsym", dlsym_type).getCallee());
+    FunctionCallee dlopen_decl =
+        M->getOrInsertFunction("dlopen", dlopen_type);
+    FunctionCallee dlsym_decl =
+        M->getOrInsertFunction("dlsym", dlsym_type);
     // Begin Iteration
     for (BasicBlock &BB : F) {
       for (Instruction &Inst : BB) {
         if (isa<CallInst>(&Inst) || isa<InvokeInst>(&Inst)) {
-          CallSite CS(&Inst);
+          auto &CS = cast<CallBase>(Inst);
           Function *calledFunction = CS.getCalledFunction();
-          if (!calledFunction) {
-            /*
-              Note:
-              For Indirect Calls:
-                CalledFunction is NULL and calledValue is usually a bitcasted
-              function pointer. We'll need to strip out the hiccups and obtain
-              the called Function* from there
-            */
-            calledFunction =
-                dyn_cast<Function>(CS.getCalledValue()->stripPointerCasts());
-          }
           // Simple Extracting Failed
           // Use our own implementation
           if (!calledFunction)
+            continue;
+          StringRef Name = calledFunction->getName();
+          if (Name.starts_with("\1"))
+            Name = Name.drop_front();
+          if (Name.starts_with("objc_") || Name.starts_with("swift_") ||
+              Name.starts_with("clang.") || Name.starts_with("-[") ||
+              Name.starts_with("+["))
+            continue;
+          if (CS.getCallingConv() != CallingConv::C ||
+              calledFunction->getCallingConv() != CallingConv::C ||
+              CS.getFunctionType() != calledFunction->getFunctionType() ||
+              CS.getFunctionType()->isVarArg() || CS.hasOperandBundles() ||
+              CS.isConvergent() || CS.hasFnAttr(Attribute::ReturnsTwice) ||
+              CS.hasFnAttr(Attribute::NoDuplicate) ||
+              calledFunction->hasFnAttribute(Attribute::Convergent) ||
+              calledFunction->hasFnAttribute(Attribute::ReturnsTwice) ||
+              calledFunction->hasFnAttribute(Attribute::NoDuplicate) ||
+              calledFunction->hasExternalWeakLinkage() ||
+              (isa<CallInst>(CS) && cast<CallInst>(CS).isTailCall()))
+            continue;
+          bool SpecialABI = false;
+          for (unsigned I = 0; I < CS.arg_size(); ++I)
+            for (Attribute::AttrKind Kind :
+                 {Attribute::StructRet, Attribute::ByVal, Attribute::InAlloca,
+                  Attribute::Preallocated, Attribute::SwiftSelf,
+                  Attribute::SwiftError, Attribute::SwiftAsync, Attribute::Nest})
+              SpecialABI |= CS.paramHasAttr(I, Kind) ||
+                            calledFunction->getAttributes().hasParamAttr(I, Kind);
+          if (SpecialABI)
             continue;
 #if LLVM_VERSION_MAJOR >= 18
           if (calledFunction->getName().starts_with("hikari_"))
@@ -319,35 +244,36 @@ struct FunctionCallObfuscate {
 
           if (this->Configuration.find(calledFunction->getName().str()) !=
               this->Configuration.end()) {
-            std::string sname =
-                this->Configuration[calledFunction->getName().str()]
-                    .get<std::string>();
+            const auto &Entry = Configuration[calledFunction->getName().str()];
+            if (!Entry.is_string())
+              continue;
+            std::string sname = Entry.get<std::string>();
+            if (sname.empty() || sname.find('\0') != std::string::npos)
+              continue;
             StringRef calledFunctionName = StringRef(sname);
-            BasicBlock *EntryBlock = CS->getParent();
+            uint64_t Flags = dlopen_flag;
             if (triple.isOSDarwin()) {
-              dlopen_flag = DARWIN_FLAG;
+              if (Flags == uint64_t(-1))
+                Flags = DARWIN_FLAG;
             } else if (triple.isAndroid()) {
-              if (triple.isArch64Bit())
-                dlopen_flag = ANDROID64_FLAG;
-              else
-                dlopen_flag = ANDROID32_FLAG;
-            } else {
-              errs() << "[FunctionCallObfuscate] Unsupported Target Triple:"
-                     << M->getTargetTriple().str() << "\n";
-              errs() << "[FunctionCallObfuscate] Applying Default Signature:"
-                     << dlopen_flag << "\n";
+              if (Flags == uint64_t(-1))
+                Flags = triple.isArch64Bit() ? ANDROID64_FLAG : ANDROID32_FLAG;
             }
-            IRBuilder<> IRB(EntryBlock, EntryBlock->getFirstInsertionPt());
+            IRBuilder<> IRB(&CS);
             Value *Handle = IRB.CreateCall(
                 dlopen_decl, {Constant::getNullValue(Int8PtrTy),
-                              ConstantInt::get(Int32Ty, dlopen_flag)});
+                              ConstantInt::get(Int32Ty, Flags)});
             // Create dlsym call
             Value *fp = IRB.CreateCall(
                 dlsym_decl,
                 {Handle, IRB.CreateGlobalStringPtr(calledFunctionName)});
-            Value *bitCastedFunction =
-                IRB.CreateBitCast(fp, CS.getCalledValue()->getType());
-            CS.setCalledFunction(bitCastedFunction);
+            Value *Resolved =
+                IRB.CreateBitCast(fp, CS.getCalledOperand()->getType());
+            // Keep the original import as a fallback for unavailable symbols.
+            Value *Available = IRB.CreateAnd(IRB.CreateIsNotNull(Handle),
+                                            IRB.CreateIsNotNull(fp));
+            CS.setCalledOperand(IRB.CreateSelect(
+                Available, Resolved, CS.getCalledOperand(), "fco.target"));
           }
         }
       }

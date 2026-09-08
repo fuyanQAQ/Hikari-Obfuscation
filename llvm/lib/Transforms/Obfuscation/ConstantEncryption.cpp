@@ -121,9 +121,6 @@ struct ConstantEncryption {
     for (Function &F : M)
       if (toObfuscate(flag, &F, "constenc") && !F.isPresplitCoroutine()) {
         errs() << "Running ConstantEncryption On " << F.getName() << "\n";
-        // Constant-expression lowering can change IR before option validation.
-        MayHaveChanged = true;
-        FixFunctionConstantExpr(&F);
         if (!toObfuscateUint32Option(&F, "constenc_times", &ObfTimesTemp))
           ObfTimesTemp = ObfTimes;
         if (!toObfuscateBoolOption(&F, "constenc_togv", &ConstToGVTemp))
@@ -144,6 +141,10 @@ struct ConstantEncryption {
           errs() << "-constenc_togv_prob=x must be 0 < x <= 100";
           return MayHaveChanged;
         }
+        if (ObfTimesTemp == 0)
+          continue;
+        MayHaveChanged = true;
+        FixFunctionConstantExpr(&F);
         uint32_t times = ObfTimesTemp;
         while (times) {
           EncryptConstants(F);
@@ -214,10 +215,10 @@ struct ConstantEncryption {
     for (Instruction &I : instructions(F)) {
       if (!shouldEncryptConstant(&I))
         continue;
-      CallInst *CI = dyn_cast<CallInst>(&I);
       for (unsigned i = 0; i < I.getNumOperands(); i++) {
-        if (CI && CI->isBundleOperand(i))
-          continue;
+        if (auto *CB = dyn_cast<CallBase>(&I))
+          if (CB->isBundleOperand(i))
+            continue;
         Value *Op = I.getOperand(i);
         if (isa<ConstantInt>(Op))
           HandleConstantIntOperand(&I, i);
@@ -244,7 +245,7 @@ struct ConstantEncryption {
         if (II && II->isBundleOperand(i))
           continue;
         if (ConstantInt *CI = dyn_cast<ConstantInt>(I.getOperand(i))) {
-          if (!(cryptoutils->get_range(100) <= ConstToGVProbTemp))
+          if (!(cryptoutils->get_range(100) < ConstToGVProbTemp))
             continue;
           GlobalVariable *GV = new GlobalVariable(
               *F.getParent(), CI->getType(), false,
@@ -261,7 +262,7 @@ struct ConstantEncryption {
       if (BinaryOperator *BO = dyn_cast<BinaryOperator>(&I)) {
         if (!BO->getType()->isIntegerTy())
           continue;
-        if (!(cryptoutils->get_range(100) <= ConstToGVProbTemp))
+        if (!(cryptoutils->get_range(100) < ConstToGVProbTemp))
           continue;
         IntegerType *IT = cast<IntegerType>(BO->getType());
         uint64_t dummy;
@@ -293,6 +294,26 @@ struct ConstantEncryption {
     if (!(flag || AreUsersInOneFunction(GVPtr)) || isDispatchOnceToken(GVPtr) ||
         isAtomicLoaded(GVPtr))
       return;
+    // Changing storage representation is safe only when every access can be
+    // rewritten. Escapes, aliases, partial accesses and atomic/volatile uses
+    // must retain the original representation.
+    if (GVPtr->isThreadLocal() || GVPtr->isExternallyInitialized() ||
+        GVPtr->hasSection())
+      return;
+    for (User *U : GVPtr->users()) {
+      if (auto *LI = dyn_cast<LoadInst>(U)) {
+        if (LI->getPointerOperand() != GVPtr || LI->isAtomic() ||
+            LI->isVolatile() || LI->getType() != GVPtr->getValueType())
+          return;
+      } else if (auto *SI = dyn_cast<StoreInst>(U)) {
+        if (SI->getPointerOperand() != GVPtr || SI->isAtomic() ||
+            SI->isVolatile() ||
+            SI->getValueOperand()->getType() != GVPtr->getValueType())
+          return;
+      } else {
+        return;
+      }
+    }
     // Prepare Types and Keys
     std::pair<ConstantInt *, ConstantInt *> keyandnew;
     ConstantInt *Old = dyn_cast<ConstantInt>(GVPtr->getInitializer());
@@ -338,7 +359,7 @@ struct ConstantEncryption {
         SI->replaceUsesOfWith(SI->getValueOperand(), XORInst);
       }
       if (XORInst && SubstituteXorTemp &&
-          cryptoutils->get_range(100) <= SubstituteXorProbTemp)
+          cryptoutils->get_range(100) < SubstituteXorProbTemp)
         SubstituteImpl::substituteXor(XORInst);
     }
   }
@@ -355,7 +376,7 @@ struct ConstantEncryption {
 
     I->setOperand(opindex, NewOperand);
     if (SubstituteXorTemp &&
-        cryptoutils->get_range(100) <= SubstituteXorProbTemp)
+        cryptoutils->get_range(100) < SubstituteXorProbTemp)
       SubstituteImpl::substituteXor(NewOperand);
   }
 

@@ -134,13 +134,18 @@ bool readFlag(Function *f, std::string attribute) {
 }
 
 bool toObfuscate(bool flag, Function *f, std::string attribute) {
+  // AntiClassDump synthesizes runtime initializers. They are implementation
+  // scaffolding, not application code; re-obfuscating them causes recursive
+  // growth and can break ObjC startup ordering.
+  if (f->getName().starts_with("AntiClassDumpInitializer"))
+    return false;
   // Check if declaration and external linkage
   if (f->isDeclaration() || f->hasAvailableExternallyLinkage()) {
     return false;
   }
-  // The existing transforms do not preserve coroutine tail-call adjacency or
-  // the restricted uses of swifterror storage. Gate by IR, not symbol spelling.
-  if (f->isPresplitCoroutine() || hasObfuscationSwiftError(*f))
+  // Coroutine and Swift-error boundaries are handled by individual passes at
+  // block/instruction granularity; do not discard an otherwise safe function.
+  if (f->isPresplitCoroutine())
     return false;
   for (Instruction &I : instructions(f))
     if (const auto *Call = dyn_cast<CallInst>(&I))

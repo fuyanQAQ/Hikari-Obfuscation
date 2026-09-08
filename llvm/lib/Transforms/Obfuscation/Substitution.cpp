@@ -57,7 +57,7 @@ struct Substitution {
     }
     if (ObfProbRateTemp > 100) {
       errs() << "InstructionSubstitution application instruction percentage "
-                "-sub_prob=x must be 0 < x <= 100";
+                "-sub_prob=x must be 0 <= x <= 100";
       return false;
     }
 
@@ -72,12 +72,20 @@ struct Substitution {
   };
   bool substitute(Function *f) {
     bool Changed = false;
+    if (ObfProbRateTemp == 0)
+      return false;
     // Loop for the number of time we run the pass on the function
     uint32_t times = ObfTimesTemp;
     do {
-      for (Instruction &inst : instructions(f))
-        if (inst.isBinaryOp() &&
-            cryptoutils->get_range(100) <= ObfProbRateTemp) {
+      SmallVector<BinaryOperator *, 32> Candidates;
+      for (Instruction &I : instructions(f))
+        if (auto *BO = dyn_cast<BinaryOperator>(&I))
+          if (BO->getType()->isIntegerTy() && !BO->use_empty())
+            Candidates.push_back(BO);
+      for (BinaryOperator *BO : Candidates) {
+        Instruction &inst = *BO;
+        if (!inst.use_empty() &&
+            cryptoutils->get_range(100) < ObfProbRateTemp) {
           switch (inst.getOpcode()) {
           case BinaryOperator::Add:
             // case BinaryOperator::FAdd:
@@ -134,7 +142,10 @@ struct Substitution {
           default:
             break;
           } // End switch
+          if (inst.use_empty())
+            inst.eraseFromParent();
         } // End isBinaryOp
+      }
     } while (--times); // for times
     return Changed;
   }
